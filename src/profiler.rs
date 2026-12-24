@@ -2163,6 +2163,45 @@ mod tests {
     }
 
     #[test]
+    fn tiny_live_budgets_can_track_any_single_address_and_rollback() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let stack = StackKey::from_parts([42; MAX_CAPTURE_DEPTH], 1);
+        for capacity in [1, 3, 17, 63, 64, 65] {
+            live::prepare(true, capacity).unwrap();
+            HOT_ALLOCATION_STATE.start();
+            let _active = RecorderActiveGuard;
+            let generation = HOT_ALLOCATION_STATE.load();
+            for pointer in 1..=256 {
+                live::record(
+                    pointer,
+                    stack,
+                    SampleWeight::for_allocation(128, 1),
+                    generation,
+                );
+                assert_eq!(
+                    live::sample_count(),
+                    1,
+                    "capacity={capacity} pointer={pointer}"
+                );
+                live::begin_reallocation(pointer).unwrap().finish(0, 0);
+                live::remove(pointer);
+                assert_eq!(live::sample_count(), 0);
+            }
+            assert_eq!(live::dropped_sample_count(), 0);
+            for pointer in 1..=1024 {
+                live::record(
+                    pointer,
+                    stack,
+                    SampleWeight::for_allocation(128, 1),
+                    generation,
+                );
+            }
+            assert_eq!(live::snapshot().len(), capacity);
+            assert_eq!(live::dropped_sample_count(), 1024 - capacity as u64);
+        }
+    }
+
+    #[test]
     fn live_snapshot_survives_reports_and_cross_thread_free() {
         let _guard = TEST_LOCK.lock().expect("lock test");
         live::prepare(true, 4096).unwrap();

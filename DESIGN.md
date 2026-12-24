@@ -49,7 +49,9 @@ space and checks availability again after reacquiring it.
 
 ## Live allocations
 
-A sampled address belongs to one of 64 shards. Each uses a 512-bit membership
+A sampled address belongs to one of up to 64 shards. For budgets below 64
+the largest power of two within the budget determines the shard count.
+Each active shard has at least one slot and uses a 512-bit membership
 filter. A negative lookup avoids the map lock. Colliding addresses share
 a counter, and saturation keeps the bit set until cleanup to avoid false
 negatives. Admission has a bounded retry budget. Removing a tracked address

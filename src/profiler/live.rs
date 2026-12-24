@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -19,7 +19,8 @@ const SHARD_COUNT: usize = 64;
 // One 64-byte filter per shard. A negative lookup reads just one word.
 const FILTER_WORDS: usize = 8;
 const FILTER_BITS: usize = FILTER_WORDS * u64::BITS as usize;
-static ENABLED: AtomicBool = AtomicBool::new(false);
+// Zero disables tracking. A published nonzero count is always a power of two.
+static ACTIVE_SHARDS: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static METADATA_PAYLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 static SHARDS: OnceLock<[LiveShard; SHARD_COUNT]> = OnceLock::new();
@@ -59,7 +60,7 @@ pub(super) struct LiveAllocationSample {
 
 #[inline]
 pub(super) fn enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
+    ACTIVE_SHARDS.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn prepare(enabled: bool, capacity: usize) -> Result<()> {
@@ -69,9 +70,12 @@ pub(super) fn prepare(enabled: bool, capacity: usize) -> Result<()> {
         return Ok(());
     }
     let shards = SHARDS.get_or_init(|| std::array::from_fn(|_| LiveShard::new()));
+    // Config validation guarantees a positive budget. Never hash a pointer
+    // into a shard that could not admit even one sample.
+    let count = 1 << capacity.min(SHARD_COUNT).ilog2();
     let mut payload_bytes = 0_usize;
-    for (index, shard) in shards.iter().enumerate() {
-        let shard_capacity = capacity / SHARD_COUNT + usize::from(index < capacity % SHARD_COUNT);
+    for (index, shard) in shards[..count].iter().enumerate() {
+        let shard_capacity = capacity / count + usize::from(index < capacity % count);
         let mut samples = HashMap::new();
         samples.try_reserve(shard_capacity).map_err(|_| {
             Error::MetadataAllocationFailed("mimalloc: cannot reserve live sample metadata")
@@ -87,12 +91,12 @@ pub(super) fn prepare(enabled: bool, capacity: usize) -> Result<()> {
         entries.capacity = shard_capacity;
     }
     METADATA_PAYLOAD_BYTES.store(payload_bytes, Ordering::Relaxed);
-    ENABLED.store(true, Ordering::Release);
+    ACTIVE_SHARDS.store(count, Ordering::Release);
     Ok(())
 }
 
 pub(super) fn clear() {
-    ENABLED.store(false, Ordering::Release);
+    ACTIVE_SHARDS.store(0, Ordering::Release);
     if let Some(shards) = SHARDS.get() {
         for shard in shards {
             let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
@@ -114,6 +118,20 @@ pub(super) fn shard_and_bit(pointer: usize) -> (usize, usize) {
         hash as usize % SHARD_COUNT,
         (hash / SHARD_COUNT as u64) as usize % FILTER_BITS,
     )
+}
+
+#[inline]
+fn active_shards() -> &'static [LiveShard] {
+    let count = ACTIVE_SHARDS.load(Ordering::Acquire);
+    SHARDS.get().map_or(&[], |shards| &shards[..count])
+}
+
+#[inline]
+fn shard_for(pointer: usize) -> Option<(&'static LiveShard, usize)> {
+    let shards = active_shards();
+    let mask = shards.len().checked_sub(1)?;
+    let (index, bit) = shard_and_bit(pointer);
+    Some((&shards[index & mask], bit))
 }
 
 impl LiveShard {
@@ -177,11 +195,9 @@ impl LiveMap {
 }
 
 pub(super) fn record(pointer: usize, stack: StackKey, weight: SampleWeight, generation: u64) {
-    let Some(shards) = SHARDS.get() else {
+    let Some((shard, bit)) = shard_for(pointer) else {
         return;
     };
-    let (index, bit) = shard_and_bit(pointer);
-    let shard = &shards[index];
     let Some(mut entries) = try_lock_for_sample(&shard.entries) else {
         // Contention drops are only charged to the event's own session: a
         // boundary-crossing in-flight hit must not inflate the successor
@@ -209,11 +225,9 @@ pub(super) fn record(pointer: usize, stack: StackKey, weight: SampleWeight, gene
 }
 
 pub(super) fn remove(pointer: usize) {
-    let Some(shards) = SHARDS.get() else {
+    let Some((shard, bit)) = shard_for(pointer) else {
         return;
     };
-    let (index, bit) = shard_and_bit(pointer);
-    let shard = &shards[index];
     if !shard.maybe_contains(bit) {
         return;
     }
@@ -240,9 +254,7 @@ pub(super) struct PendingReallocation {
 }
 
 pub(super) fn begin_reallocation(pointer: usize) -> Option<PendingReallocation> {
-    let shards = SHARDS.get()?;
-    let (index, bit) = shard_and_bit(pointer);
-    let shard = &shards[index];
+    let (shard, bit) = shard_for(pointer)?;
     if !shard.maybe_contains(bit) {
         return None;
     }
@@ -266,9 +278,7 @@ impl PendingReallocation {
         new_size: u64,
     ) -> Option<(LiveAllocationSample, u64)> {
         self.finished = true;
-        let shards = SHARDS.get()?;
-        let (index, bit) = shard_and_bit(self.pointer);
-        let shard = &shards[index];
+        let (shard, bit) = shard_for(self.pointer)?;
         let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
         if !enabled() || !session_is_current(self.generation) {
             return None;
@@ -296,10 +306,9 @@ impl Drop for PendingReallocation {
             return;
         }
         with_profiler_suppressed(|| {
-            let Some(shards) = SHARDS.get() else {
+            let Some((shard, _)) = shard_for(self.pointer) else {
                 return;
             };
-            let shard = &shards[shard_and_bit(self.pointer).0];
             let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
             if enabled()
                 && session_is_current(self.generation)
@@ -312,11 +321,9 @@ impl Drop for PendingReallocation {
 }
 
 pub(super) fn transfer_sample(pointer: usize, sample: LiveAllocationSample, generation: u64) {
-    let Some(shards) = SHARDS.get() else {
+    let Some((shard, bit)) = shard_for(pointer) else {
         return;
     };
-    let (index, bit) = shard_and_bit(pointer);
-    let shard = &shards[index];
     let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
     if !enabled() || !session_is_current(generation) {
         return;
@@ -335,15 +342,10 @@ pub(super) fn snapshot() -> Vec<LiveAllocationSample> {
 
 pub(super) fn snapshot_into(samples: &mut Vec<LiveAllocationSample>) {
     samples.clear();
-    if !enabled() {
-        return;
-    }
-    let Some(shards) = SHARDS.get() else {
-        return;
-    };
+    let shards = active_shards();
     // Occupancy is only a sizing hint: workers can add/remove records while
     // reporting. Stable empty/sparse heaps need no whole-shard reservation.
-    samples.reserve_exact(sample_count());
+    samples.reserve_exact(occupancy(shards));
     for shard in shards {
         snapshot_shard(shard, samples, Vec::reserve);
     }
@@ -383,15 +385,14 @@ fn snapshot_shard(
 }
 
 pub(super) fn sample_count() -> usize {
-    SHARDS
-        .get()
-        .map(|shards| {
-            shards
-                .iter()
-                .map(|shard| shard.count.load(Ordering::Relaxed))
-                .sum()
-        })
-        .unwrap_or(0)
+    occupancy(active_shards())
+}
+
+fn occupancy(shards: &[LiveShard]) -> usize {
+    shards
+        .iter()
+        .map(|shard| shard.count.load(Ordering::Relaxed))
+        .sum()
 }
 
 pub(super) fn dropped_sample_count() -> u64 {
