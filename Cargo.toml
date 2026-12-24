@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/houseme/mimalloc-profiling"
+documentation = "https://docs.rs/mimalloc-profiling"
+readme = "README.md"
 description = "Sampled allocation and live heap profiles in pprof format for mimalloc and other Rust global allocators"
 keywords = ["mimalloc", "profiling", "pprof", "heap", "allocator"]
 categories = ["memory-management", "development-tools::profiling"]
-include = ["src/**", "tests/**", "examples/**", "README.md", "DESIGN.md", "LICENSE", "NOTICE"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE", "NOTICE"]
 
 [features]
 default = []

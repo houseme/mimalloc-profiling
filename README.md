@@ -1,34 +1,63 @@
 # mimalloc-profiling
 
-Collect sampled Rust allocations and live heap snapshots as uncompressed
-[pprof](https://github.com/google/pprof) protobufs. The application selects one
-global allocator and owns the reporting schedule. The library starts no
-background threads and performs no uploads.
+[![Crates.io](https://img.shields.io/crates/v/mimalloc-profiling.svg)](https://crates.io/crates/mimalloc-profiling)
+[![Documentation](https://docs.rs/mimalloc-profiling/badge.svg)](https://docs.rs/mimalloc-profiling)
+[![CI](https://github.com/houseme/mimalloc-profiling/actions/workflows/ci.yml/badge.svg)](https://github.com/houseme/mimalloc-profiling/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](#rust-toolchain-compatibility)
 
-## Choose one allocator
+Find which Rust call sites allocate the most memory and which allocations
+remain live. `mimalloc-profiling` wraps a single `GlobalAlloc` implementation
+and returns uncompressed [pprof](https://github.com/google/pprof) protobufs.
+Your application decides when to record, save or upload each report.
 
-For a checkout next to your application, use the official Microsoft bindings
-with this manifest.
+[Configuration](#configuration) · [Diagnostics](#diagnostics) ·
+[Design](DESIGN.md) · [Changelog](CHANGELOG.md)
+
+## Try it locally
+
+Run the [example](examples/profile.rs) from the repository root. It uses
+`std::alloc::System`, keeps a 2 MiB buffer alive through the snapshot and
+writes `heap.pprof` in the current directory.
+
+```sh
+cargo run --locked --example profile
+pprof -top -sample_index=inuse_space heap.pprof
+```
+
+The second command requires the optional `pprof` CLI. Use
+`-sample_index=alloc_space` to inspect allocation traffic instead.
+
+## Add it to an application
+
+Add the profiler and one allocator to your `Cargo.toml`. This example
+uses Microsoft's `mimalloc` bindings.
 
 ```toml
 [dependencies]
-mimalloc-profiling = { path = "../mimalloc-profiling" }
+mimalloc-profiling = "0.1.0"
 mimalloc = "3.7.3"
 ```
 
-For the RustFS bindings, replace the last dependency with this alias. The Rust
-code stays the same.
+To use the RustFS bindings, replace only the `mimalloc` line. The alias keeps
+the Rust imports unchanged.
 
 ```toml
 mimalloc = { package = "rustfs-mimalloc", version = "0.8.2" }
 ```
 
-Both native crates declare `links = "mimalloc"`. Keep exactly one provider
-in a Cargo dependency graph. The profiling library has no allocator dependency
-and also accepts `std::alloc::System` or another `GlobalAlloc` implementation.
-Switching providers requires rebuilding the application.
+For a local checkout beside your application, replace the profiler dependency
+with `mimalloc-profiling = { path = "../mimalloc-profiling" }`.
 
-## Record a profile
+Both native providers declare `links = "mimalloc"`. Choose one per dependency
+graph and rebuild to switch. The profiler itself has no allocator dependency.
+It forwards allocation, zeroing, resizing and deallocation to the provider
+using static dispatch.
+
+### Capture a live heap snapshot
+
+Install the wrapper once in the application binary. Replace the example
+allocation with the work you want to measure.
 
 ```rust
 use mimalloc::MiMalloc;
@@ -43,103 +72,163 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live_heap_tracking: true,
         ..Default::default()
     })?;
+
     let retained = vec![0_u8; 2 * 1024 * 1024];
     let mut bytes = Vec::new();
     profiler.report_into(&mut bytes)?;
     std::hint::black_box(&retained);
     profiler.stop();
+
     std::fs::write("heap.pprof", bytes)?;
     Ok(())
 }
 ```
 
-Use `report()` for an owned vector. For periodic snapshots, consume each
-report before the next `report_into(&mut bytes)` replaces its contents.
-Reusing the vector retains its capacity. The caller may shrink it after
-an unusually large report. A stopped session returns `Error::Inactive` and
-leaves the vector untouched. Only one session can run at a time. Collect a
-final report before calling `stop()` or dropping the owner.
+For a single report, `profiler.report()?` returns an owned `Vec<u8>`.
+For periodic reports, consume the bytes before the next `report_into` call
+replaces them. The vector retains its capacity. To decode a report in Rust,
+use `mimalloc_profiling::pprof::Profile` with `prost::Message` from `prost 0.14`.
 
-The same library instance must supply the global wrapper and the session.
-Adapters using the older `rustfs-mimalloc-profiling` package own separate
-recorder state. Migrate both ends together or pass the encoded bytes to a
-consumer directly. Direct C allocations and allocations made before startup
-are outside the sampling window.
+Only one session can run per process. Collect the final report before
+`stop()` or drop, since both discard pending samples. Calling `stop()` again
+is safe. A stopped profiler returns `Error::Inactive` and leaves the output
+buffer untouched.
 
-## Reading the data
+## Interpret a report
 
-- `alloc_objects` and `alloc_space` estimate newly allocated objects and
-  requested bytes in the drained interval. The `__delta__="false"` label
-  tells compatible collectors that these are already interval values.
-- `live_heap_tracking` adds `inuse_objects` and `inuse_space` for retained
-  sampled allocations. The live snapshot spans individual shards and can
-  observe concurrent changes. Estimates do not measure RSS.
-- `mimalloc_stats()` exposes pending records, drops, report timing and live
-  metadata size. A bounded drain can leave work for the next report. Inspect
-  both drop counters when tuning the sample interval or buffer capacities.
-  Statistics read the registered rings without allocating. A busy registry
-  or ring yields `buffered_samples: None`. Retry later before assuming the
-  queue is empty.
-- `MimallocStackCapture::Portable` is the default. `Native` uses glibc
-  backtrace on Linux GNU and returns a configuration error elsewhere.
-  Linux and Apple builds collect image mappings and build IDs. Preserve
-  debug information for file and line resolution. Keep sampled code loaded
-  through reporting and avoid concurrent image loading on Apple platforms.
-- The application-only `no_hooks` feature removes recording from optimized
-  allocation paths. It disables session startup for all users of this crate
-  in the feature-unified graph. Native mimalloc profiling options have no
-  effect on this Rust sampler.
+The sampler estimates requested bytes and object counts from allocations
+that pass through the wrapper during the session. Direct C allocations,
+pre-existing objects and process RSS are outside its scope.
 
-See [DESIGN.md](DESIGN.md) for the sampling estimator, queue bounds and
-session synchronization.
+| Sample types | What they measure | Default view |
+| --- | --- | --- |
+| `alloc_objects`, `alloc_space` | New allocation events drained for this report | `alloc_space` |
+| `inuse_objects`, `inuse_space` | Sampled objects still live when their shard was read | `inuse_space` when live tracking is enabled |
+
+For example, a retained buffer can appear in two consecutive live snapshots
+while contributing allocation traffic only to the first. Freeing it on
+another thread removes it from subsequent snapshots. An in-place resize
+keeps the original allocation stack. A move samples the replacement
+independently, and a failed resize preserves the old entry.
+
+The `__delta__="false"` label tells compatible collectors that allocation
+values already describe intervals. A drain limit can defer events to later
+reports. A live snapshot reads one shard at a time while workers continue
+to allocate and free memory.
+
+## Configuration
+
+Start with `MimallocConfig::default()` and override the fields you need.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `sample_interval_bytes` | 1 MiB | Mean spacing of Poisson samples. Smaller values capture more stacks and increase CPU cost. |
+| `max_depth` | 64 | Maximum stack depth, from 1 to 64. |
+| `stack_capture` | `Portable` | Use `MimallocStackCapture::Native` on Linux with glibc for native stack capture. |
+| `ring_capacity` | 512 | Shared event capacity, in addition to 64 records per sampling thread. |
+| `report_drain_limit` | 1,000,000 | Maximum allocation events per report. Live snapshots have their own budget. |
+| `live_heap_tracking` | `false` | Track sampled pointers across reports. Freeing a tracked pointer may wait for its shard lock. |
+| `max_live_samples` | 16,384 | Preallocated live entry budget shared across up to 64 shards. Small budgets use fewer shards. |
+
+The interval, ring capacity and drain limit must be positive. Live tracking
+also requires a positive live budget. Workers allocate their thread-local
+rings on the first sample and retain the storage until thread exit.
+
+The application-only `no_hooks` feature compiles the wrapper down to plain
+allocator forwarding in optimized builds. It disables profiling for every
+consumer of the same feature-unified crate. Native mimalloc profiling
+options operate independently of this sampler.
+
+## Diagnostics
+
+`mimalloc_stats()` reads counters without allocating or waiting for a busy
+registry or ring. Compare successive snapshots to spot growing losses.
+
+| Signal | What to check |
+| --- | --- |
+| `buffered_samples` | `Some(n)` estimates the backlog. `None` means a lock was busy. Retry before assuming the queue is empty. |
+| `dropped_samples` | Check queue pressure and contention. Report more often, increase `ring_capacity` or sample less frequently. |
+| `dropped_live_samples` | Check the live budget and shard contention. A single shard can fill before the total budget is exhausted. |
+| `reported_samples` | Counts drained allocation records before stack aggregation. Repeated live snapshots do not increase it. |
+| `live_metadata_payload_bytes` | Preallocated live entry storage, excluding table overhead and allocator bookkeeping. |
+| `last_pprof_encode_elapsed_micros` | Mapping collection and encoding time. Compare with `last_report_elapsed_micros()` for the full report cost. |
+
+### If startup fails
+
+- `AllocatorNotObserved` means the wrapper has not yet seen a successful
+  allocation. Check the global allocator and make sure the application and
+  its profiler adapter use the same instance of this crate. The older
+  `rustfs-mimalloc-profiling` package has separate recorder state.
+- `AlreadyActive` means an existing session owns the recorder. Stop or drop
+  that owner before starting another session.
+- `InvalidConfig` can indicate an invalid bound, unsupported capture mode
+  or enabled `no_hooks` feature. Check the error message for the specific cause.
+- `MetadataAllocationFailed` releases session ownership. Retry with smaller
+  event or live capacities.
+
+## Rust toolchain compatibility
+
+This crate uses Rust 2024. CI tests stable Rust on Linux and macOS with
+both providers. The manifest declares no minimum Rust version.
+
+Portable capture is the default. Native capture requires Linux with glibc.
+Linux, macOS and iOS builds collect executable mappings and build IDs where
+available. Preserve debug information for file and line resolution. Keep
+sampled code loaded through reporting and avoid concurrent image loading
+or unloading on Apple platforms.
 
 ## Validation and overhead
 
-Run the core and the two isolated provider workspaces with stable Rust.
-The process-wide sampler requires serial test cases. Individual stress tests
-create their own concurrent workers.
+The [CI workflow](https://github.com/houseme/mimalloc-profiling/actions/workflows/ci.yml) tests the core and each provider
+in separate Cargo workspaces. Run session tests serially because they share
+the process recorder. Stress tests create their own concurrent workers.
 
 ```sh
-cargo test --locked -- --test-threads=1
+export RUST_TEST_THREADS=1
+cargo test --locked
 cargo test --locked --features no_hooks
-cargo test --locked --release --test pressure -- --include-ignored --test-threads=1
+cargo test --locked --release --test pressure -- --include-ignored
 for backend in upstream rustfs; do
     manifest="providers/$backend/Cargo.toml"
-    cargo test --locked --manifest-path "$manifest" -- --include-ignored --test-threads=1
-    cargo test --locked --manifest-path "$manifest" --release --test mimalloc_release
+    cargo test --locked --manifest-path "$manifest" -- --include-ignored
+    cargo test --locked --manifest-path "$manifest" --release --test mimalloc_release --test report_into
+    cargo test --locked --manifest-path "$manifest" --examples
 done
 ```
 
-The small [profile example](examples/profile.rs) uses the system allocator.
-The provider workspaces share benchmarks for bare allocation, inactive
-hooks, allocation profiling and live heap tracking.
+Compare bare allocation, inactive hooks, active sampling and live tracking
+with the same provider and build settings.
 
 ```sh
 manifest=providers/upstream/Cargo.toml
 cargo run --release --locked --manifest-path "$manifest" --example mimalloc_baseline
 cargo run --release --locked --manifest-path "$manifest" --example mimalloc_overhead
-MIMALLOC_BENCH_MODE=active MIMALLOC_BENCH_REPORT_INTERVAL_MS=25 \
-MIMALLOC_BENCH_RING_CAPACITY=65536 \
-cargo run --release --locked --manifest-path "$manifest" --example mimalloc_overhead
+for mode in active live; do
+    MIMALLOC_BENCH_MODE="$mode" MIMALLOC_BENCH_REPORT_INTERVAL_MS=25 \
+    MIMALLOC_BENCH_RING_CAPACITY=65536 \
+    cargo run --release --locked --manifest-path "$manifest" --example mimalloc_overhead
+done
 ```
 
-Use `MIMALLOC_BENCH_MODE=live` to include live tracking and
-`MIMALLOC_BENCH_PPROF_PATH=last.pprof.gz` to export the last report.
-Keep allocator, build flags, sample interval and workload constant when
-comparing builds. Check repeatability, pending samples and losses before
+Use `providers/rustfs/Cargo.toml` for the RustFS provider. Set
+`MIMALLOC_BENCH_PPROF_PATH=last.pprof.gz` to export the last active or live
+report. Check repeatability, pending samples and both drop counters before
 drawing conclusions from throughput.
 
 ## Releases
 
-The Release workflow runs the Linux and macOS checks for both allocators.
+The [Release workflow](https://github.com/houseme/mimalloc-profiling/actions/workflows/release.yml) runs the Linux and
+macOS checks for both allocators.
 Use **Actions → Release → Run workflow** on `main` for a credentials-free
 `cargo publish --dry-run`. Branch pushes run CI only.
 
 1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with
    permission to publish `mimalloc-profiling` on crates.io.
-2. Bump the package version in `Cargo.toml`. Run `cargo check` at the root
-   and with each `providers/*/Cargo.toml` manifest. Commit the manifest and
-   all three lockfiles to `main` and wait for CI to pass.
+2. Set the release version in `Cargo.toml` and move the corresponding
+   changes from `Unreleased` to a dated entry in [CHANGELOG.md](CHANGELOG.md).
+   Run `cargo check` at the root and with each `providers/*/Cargo.toml`
+   manifest. Commit the version, changelog and updated lockfiles to `main`
+   and wait for CI to pass.
 3. Push a matching tag from the tested commit, for example
    `git tag -a v0.1.0 -m v0.1.0` followed by `git push origin v0.1.0`.
 
