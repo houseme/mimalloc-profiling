@@ -1,0 +1,9 @@
+The sampling profiler and pprof encoder originated in grafana/pyroscope-rs,
+pull request #572, commit 344090cd100229f50e689736552a08c532929f62.
+https://github.com/grafana/pyroscope-rs/pull/572
+The original code is distributed under the Apache License, Version 2.0.
+Copyright 2022 Pyroscope
+
+This standalone crate adapts rustfs-mimalloc-profiling 0.8.2 from
+https://github.com/houseme/rustfs-mimalloc/tree/63d5fc8bd47bc90a65bc129a327b80caabcf155a/rustfs-mimalloc-profiling
+under the Apache License, Version 2.0.
