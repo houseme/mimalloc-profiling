@@ -77,6 +77,9 @@ are outside the sampling window.
 - `mimalloc_stats()` exposes pending records, drops, report timing and live
   metadata size. A bounded drain can leave work for the next report. Inspect
   both drop counters when tuning the sample interval or buffer capacities.
+  Statistics read the registered rings without allocating. A busy registry
+  or ring yields `buffered_samples: None`. Retry later before assuming the
+  queue is empty.
 - `MimallocStackCapture::Portable` is the default. `Native` uses glibc
   backtrace on Linux GNU and returns a configuration error elsewhere.
   Linux and Apple builds collect image mappings and build IDs. Preserve

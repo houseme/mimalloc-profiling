@@ -466,7 +466,7 @@ pub struct MimallocStats {
     /// Sample records rejected by queue pressure, registration contention,
     /// or unavailable TLS during thread teardown.
     pub dropped_samples: u64,
-    /// Number of samples currently buffered for the next report, if the buffer lock is available.
+    /// Approximate pending samples, or `None` if the registry or any ring is busy.
     pub buffered_samples: Option<usize>,
     /// Duration of the most recent image-metadata collection and pprof encoding
     /// step in microseconds, excluding stack resolution and sample aggregation.
@@ -1197,7 +1197,9 @@ impl TlsSampleBufferRegistry {
     }
 
     fn buffers(&self) -> Vec<Arc<Mutex<TlsSampleBuffer>>> {
-        self.buffers.iter().filter_map(Clone::clone).collect()
+        let mut buffers = Vec::with_capacity(self.buffers.len() - self.free_ids.len());
+        buffers.extend(self.buffers.iter().flatten().cloned());
+        buffers
     }
 }
 
@@ -1232,17 +1234,14 @@ fn registered_tls_sample_buffers() -> Vec<Arc<Mutex<TlsSampleBuffer>>> {
 }
 
 fn registered_tls_buffered_samples() -> Option<usize> {
-    with_profiler_suppressed(|| {
-        let buffers = registered_tls_sample_buffers();
-        let mut buffered_samples = 0_usize;
-        for buffer in buffers {
-            let Ok(buffer) = buffer.try_lock() else {
-                return None;
-            };
-            buffered_samples = buffered_samples.saturating_add(buffer.len());
-        }
-        Some(buffered_samples)
-    })
+    // Diagnostics never wait on worker teardown or an active drain. Borrow
+    // the rings in place and release each guard before probing the next one.
+    let registry = TLS_SAMPLE_BUFFER_REGISTRY.try_lock().ok()?;
+    let mut buffered = 0_usize;
+    for ring in registry.buffers.iter().flatten() {
+        buffered = buffered.saturating_add(ring.try_lock().ok()?.len());
+    }
+    Some(buffered)
 }
 
 fn count_recorded_samples() -> usize {
@@ -2862,6 +2861,27 @@ mod tests {
         assert_eq!(drain_recorded_samples_into(&mut out, 1), 1);
         assert_eq!(out[0].stack, stack);
         clear_test_buffers();
+    }
+
+    #[test]
+    fn stats_skip_contended_registry_and_ring_without_losing_events() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_test_buffers();
+        let ring = RegisteredTlsSampleBuffer::new();
+        let stack = StackKey::from_parts([42; MAX_CAPTURE_DEPTH], 1);
+        let mut held = ring.try_lock().unwrap();
+        assert!(held.push(test_sample(stack)));
+        assert_eq!(mimalloc_stats().buffered_samples, None);
+        drop(held);
+        let registry = TLS_SAMPLE_BUFFER_REGISTRY.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(mimalloc_stats().buffered_samples));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(registry);
+        worker.join().unwrap().unwrap();
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(mimalloc_stats().buffered_samples, Some(1));
+        assert_eq!(drain_samples_for_report(1).len(), 1);
     }
 
     #[test]
