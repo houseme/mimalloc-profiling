@@ -626,8 +626,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SamplingAllocator<A> {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // Remove before freeing: another thread may immediately reuse this
         // address once the provider receives it.
-        if hooks_enabled() && live::enabled() {
-            remove_live_allocation(ptr as usize);
+        if hooks_enabled() {
+            live::remove(ptr as usize);
         }
         // SAFETY: Deallocation is forwarded unchanged; callers must pass a
         // pointer and layout that satisfy the `GlobalAlloc::dealloc` contract.
@@ -872,17 +872,6 @@ impl Profiler {
 #[inline(always)]
 const fn hooks_enabled() -> bool {
     cfg!(not(feature = "no_hooks"))
-}
-
-// Keep table lookups out of the default allocator's deallocation body, including
-// their stack/register requirements. `live::remove` never allocates, captures or
-// records, so it needs no recursion suppression of its own.
-#[inline(never)]
-fn remove_live_allocation(pointer: usize) {
-    if !hooks_enabled() {
-        return;
-    }
-    live::remove(pointer);
 }
 
 fn with_profiler_suppressed<R>(f: impl FnOnce() -> R) -> R {

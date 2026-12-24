@@ -59,8 +59,13 @@ pub(super) struct LiveAllocationSample {
 }
 
 #[inline]
+fn active_count() -> usize {
+    ACTIVE_SHARDS.load(Ordering::Acquire)
+}
+
+#[inline]
 pub(super) fn enabled() -> bool {
-    ACTIVE_SHARDS.load(Ordering::Acquire) != 0
+    active_count() != 0
 }
 
 pub(super) fn prepare(enabled: bool, capacity: usize) -> Result<()> {
@@ -122,14 +127,14 @@ pub(super) fn shard_and_bit(pointer: usize) -> (usize, usize) {
 
 #[inline]
 fn active_shards() -> &'static [LiveShard] {
-    let count = ACTIVE_SHARDS.load(Ordering::Acquire);
+    let count = active_count();
     SHARDS.get().map_or(&[], |shards| &shards[..count])
 }
 
 #[inline]
-fn shard_for(pointer: usize) -> Option<(&'static LiveShard, usize)> {
-    let shards = active_shards();
-    let mask = shards.len().checked_sub(1)?;
+fn shard_for(pointer: usize, count: usize) -> Option<(&'static LiveShard, usize)> {
+    let mask = count.checked_sub(1)?;
+    let shards = SHARDS.get()?;
     let (index, bit) = shard_and_bit(pointer);
     Some((&shards[index & mask], bit))
 }
@@ -195,7 +200,7 @@ impl LiveMap {
 }
 
 pub(super) fn record(pointer: usize, stack: StackKey, weight: SampleWeight, generation: u64) {
-    let Some((shard, bit)) = shard_for(pointer) else {
+    let Some((shard, bit)) = shard_for(pointer, active_count()) else {
         return;
     };
     let Some(mut entries) = try_lock_for_sample(&shard.entries) else {
@@ -224,8 +229,18 @@ pub(super) fn record(pointer: usize, stack: StackKey, weight: SampleWeight, gene
     }
 }
 
+#[inline]
 pub(super) fn remove(pointer: usize) {
-    let Some((shard, bit)) = shard_for(pointer) else {
+    let count = active_count();
+    if count != 0 {
+        remove_active(pointer, count);
+    }
+}
+
+// Keep the map lookup out of the allocator shim and reuse the published count.
+#[inline(never)]
+fn remove_active(pointer: usize, count: usize) {
+    let Some((shard, bit)) = shard_for(pointer, count) else {
         return;
     };
     if !shard.maybe_contains(bit) {
@@ -254,7 +269,7 @@ pub(super) struct PendingReallocation {
 }
 
 pub(super) fn begin_reallocation(pointer: usize) -> Option<PendingReallocation> {
-    let (shard, bit) = shard_for(pointer)?;
+    let (shard, bit) = shard_for(pointer, active_count())?;
     if !shard.maybe_contains(bit) {
         return None;
     }
@@ -278,7 +293,7 @@ impl PendingReallocation {
         new_size: u64,
     ) -> Option<(LiveAllocationSample, u64)> {
         self.finished = true;
-        let (shard, bit) = shard_for(self.pointer)?;
+        let (shard, bit) = shard_for(self.pointer, active_count())?;
         let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
         if !enabled() || !session_is_current(self.generation) {
             return None;
@@ -306,7 +321,7 @@ impl Drop for PendingReallocation {
             return;
         }
         with_profiler_suppressed(|| {
-            let Some((shard, _)) = shard_for(self.pointer) else {
+            let Some((shard, _)) = shard_for(self.pointer, active_count()) else {
                 return;
             };
             let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
@@ -321,7 +336,7 @@ impl Drop for PendingReallocation {
 }
 
 pub(super) fn transfer_sample(pointer: usize, sample: LiveAllocationSample, generation: u64) {
-    let Some((shard, bit)) = shard_for(pointer) else {
+    let Some((shard, bit)) = shard_for(pointer, active_count()) else {
         return;
     };
     let mut entries = shard.entries.lock().unwrap_or_else(|err| err.into_inner());
