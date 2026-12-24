@@ -129,6 +129,26 @@ Keep allocator, build flags, sample interval and workload constant when
 comparing builds. Check repeatability, pending samples and losses before
 drawing conclusions from throughput.
 
+## Releases
+
+The Release workflow runs the Linux and macOS checks for both allocators.
+Use **Actions → Release → Run workflow** on `main` for a credentials-free
+`cargo publish --dry-run`. Branch pushes run CI only.
+
+1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with
+   permission to publish `mimalloc-profiling` on crates.io.
+2. Bump the package version in `Cargo.toml`. Run `cargo check` at the root
+   and with each `providers/*/Cargo.toml` manifest. Commit the manifest and
+   all three lockfiles to `main` and wait for CI to pass.
+3. Push a matching tag from the tested commit, for example
+   `git tag -a v0.1.0 -m v0.1.0` followed by `git push origin v0.1.0`.
+
+Only a version tag pointing to a commit on `main` can trigger publication.
+The workflow checks the registry archive against the local SHA-256 digest,
+then creates a GitHub Release with generated notes and the verified crate.
+For a partial failure, rerun the same workflow on the original tag. An
+existing, non-yanked version is reused only if its checksum matches.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

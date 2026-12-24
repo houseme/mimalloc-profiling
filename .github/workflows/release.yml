@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      checksum: ${{ steps.package.outputs.checksum }}
+      revision: ${{ steps.package.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Check version, source and package
+        id: package
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "mimalloc-profiling") | .version')
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/v$version" ]] || {
+              echo "::error::Tag must match Cargo.toml version $version"
+              exit 1
+            }
+            git merge-base --is-ancestor HEAD origin/main || {
+              echo "::error::Release commit must be on main"
+              exit 1
+            }
+            [[ "$(git rev-parse "$GITHUB_REF^{commit}")" == "$(git rev-parse HEAD)" ]]
+          fi
+          cargo package --locked
+          archive="target/package/mimalloc-profiling-$version.crate"
+          checksum=$(sha256sum "$archive" | cut -d ' ' -f1)
+          {
+            echo "version=$version"
+            echo "checksum=$checksum"
+            echo "revision=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Rehearse publication without credentials
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo publish --locked --dry-run --registry crates-io
+      - name: Check for an existing version
+        id: registry
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          EXPECTED: ${{ steps.package.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          response="$RUNNER_TEMP/registry.json"
+          code=$(curl --silent --show-error --retry 3 --max-time 30 -A "$GITHUB_REPOSITORY release" \
+            -o "$response" -w '%{http_code}' "https://crates.io/api/v1/crates/mimalloc-profiling/$VERSION")
+          case "$code" in
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            200) jq -e --arg sha "$EXPECTED" '.version.checksum == $sha and .version.yanked == false' "$response" ||
+              { echo "::error::Existing version is yanked or has different contents"; exit 1; } ;;
+            *) echo "::error::Unexpected registry status $code"; exit 1 ;;
+          esac
+      - name: Publish a new crate version
+        if: steps.registry.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          : "${CARGO_REGISTRY_TOKEN:?Configure the CARGO_REGISTRY_TOKEN repository secret}"
+          cargo publish --locked --registry crates-io
+
+  release:
+    if: github.event_name == 'push'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      EXPECTED: ${{ needs.publish.outputs.checksum }}
+    steps:
+      - name: Verify registry archive
+        run: |
+          set -euo pipefail
+          archive="mimalloc-profiling-$VERSION.crate"
+          curl --fail --silent --show-error --retry 6 --retry-all-errors --max-time 30 \
+            -o "$archive" "https://static.crates.io/crates/mimalloc-profiling/$archive"
+          echo "$EXPECTED  $archive" | sha256sum --check
+      - name: Publish the matching GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.publish.outputs.revision }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$REVISION" ]] || {
+            echo "::error::Tag changed after packaging"
+            exit 1
+          }
+          if draft=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft') &&
+             [[ "$draft" == false ]]; then
+            echo "Release $tag is already published"
+            exit 0
+          fi
+          args=()
+          if [[ "$VERSION" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$tag" "mimalloc-profiling-$VERSION.crate" \
+            -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${args[@]}"
