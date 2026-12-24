@@ -1,0 +1,35 @@
+[package]
+name = "profiling-upstream"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mimalloc-profiling = { path = "../.." }
+provider = { package = "mimalloc", version = "=3.7.3" }
+
+[dev-dependencies]
+prost = "0.14"
+libflate = "2.3"
+
+[[test]]
+name = "profiling"
+path = "../profiling.rs"
+
+[[test]]
+name = "mimalloc_release"
+path = "../mimalloc_release.rs"
+
+[[test]]
+name = "report_into"
+path = "../report_into.rs"
+
+[[example]]
+name = "mimalloc_baseline"
+path = "../mimalloc_baseline.rs"
+
+[[example]]
+name = "mimalloc_overhead"
+path = "../mimalloc_overhead.rs"
